@@ -1,6 +1,14 @@
 package com.pagreylabs.expiry
 
 import android.Manifest
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import android.app.Activity
 import android.app.AlarmManager
 import android.app.DatePickerDialog
@@ -162,7 +170,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private var lookup: java.util.concurrent.Future<*>? = null
+    private var scanVersion = 0L
+
+    override fun onDestroy() {
+        clearScan()
+        super.onDestroy()
+    }
+
     private fun clearScan() {
+        scanVersion++
+        lookup?.cancel(true)
         scannedBarcode = null
         scannedProductName = ""
         scannedProductCategory = ""
@@ -178,10 +196,13 @@ class MainActivity : ComponentActivity() {
         GmsBarcodeScanning.getClient(this, options).startScan()
             .addOnSuccessListener { barcode ->
                 barcode.rawValue?.trim()?.takeIf { it.isNotEmpty() }?.let { code ->
+                    clearScan()
+                    val version = scanVersion
                     scannedBarcode = code
-                    ExpiryRepository(applicationContext).recordScan(code)
-                    ProductLookup.lookup(code) { result ->
+                    kotlin.concurrent.thread { ExpiryRepository(applicationContext).recordScan(code) }
+                    lookup = ProductLookup.lookup(code) { result ->
                         runOnUiThread {
+                            if (scanVersion != version || isDestroyed || isFinishing) return@runOnUiThread
                             when {
                                 result == null ->
                                     Toast.makeText(this, R.string.product_lookup_error, Toast.LENGTH_SHORT).show()
@@ -237,26 +258,79 @@ private fun ExpiryApp(
     val r = context.resources
     val repository = remember { ExpiryRepository(context.applicationContext) }
     val billingManager = remember { PremiumBillingManager(context.applicationContext) }
+    val checked by billingManager.checked.collectAsState()
     val isPremium by billingManager.isPremium.collectAsState()
     val billingOffers by billingManager.offers.collectAsState()
     val lifetimeOffer by billingManager.lifetimeOffer.collectAsState()
 
+    var today by remember { mutableLongStateOf(ExpiryDateUtils.startOfToday().timeInMillis) }
     DisposableEffect(billingManager) {
-        billingManager.connect()
-        onDispose { billingManager.close() }
+        val lifecycle = (context as ComponentActivity).lifecycle
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                today = ExpiryDateUtils.startOfToday().timeInMillis
+                billingManager.refresh()
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            billingManager.close()
+        }
+    }
+    LaunchedEffect(Unit) {
+        while (true) {
+            val tomorrow = ExpiryDateUtils.startOfToday().apply { add(Calendar.DAY_OF_YEAR, 1) }
+            kotlinx.coroutines.delay((tomorrow.timeInMillis - System.currentTimeMillis()).coerceIn(1000L, 60000L))
+            today = ExpiryDateUtils.startOfToday().timeInMillis
+        }
     }
 
-    var items by remember { mutableStateOf(repository.all()) }
-    var search by remember { mutableStateOf("") }
-    var filter by remember { mutableStateOf(Filter.ALL) }
-    var tab by remember { mutableStateOf(AppTab.HOME) }
+    val scope = rememberCoroutineScope()
+    var items by remember { mutableStateOf(emptyList<ExpiryItem>()) }
+    var busy by remember { mutableStateOf(false) }
+    var dataError by remember { mutableStateOf(false) }
+    fun updateInventory(change: () -> Unit, done: () -> Unit) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                items = withContext(Dispatchers.IO) {
+                    change()
+                    repository.all()
+                }
+                done()
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                dataError = true
+                Toast.makeText(context, R.string.data_operation_error, Toast.LENGTH_LONG).show()
+            } finally {
+                busy = false
+            }
+        }
+    }
+    LaunchedEffect(repository) { updateInventory({}, {}) }
+    fun saveProduct(product: ExpiryItem, done: () -> Unit) {
+        var alertMissed = false
+        updateInventory({
+            val saved = repository.save(product)
+            scheduleReminder(context, saved)
+            alertMissed = ExpiryDateUtils.reminderTrigger(saved.expiryMillis, saved.reminderDays) <= System.currentTimeMillis()
+        }) {
+            if (alertMissed) Toast.makeText(context, R.string.no_future_alert, Toast.LENGTH_LONG).show()
+            done()
+        }
+    }
+    var search by rememberSaveable { mutableStateOf("") }
+    var filter by rememberSaveable { mutableStateOf(Filter.ALL) }
+    var tab by rememberSaveable { mutableStateOf(AppTab.HOME) }
     var editing by remember { mutableStateOf<ExpiryItem?>(null) }
-    var showAdd by remember { mutableStateOf(false) }
+    var showAdd by rememberSaveable { mutableStateOf(false) }
     var showPremium by remember { mutableStateOf(false) }
     var deleteTarget by remember { mutableStateOf<ExpiryItem?>(null) }
     var outcomeTarget by remember { mutableStateOf<ExpiryItem?>(null) }
 
-    val filtered = remember(items, search, filter) {
+    val filtered = remember(items, search, filter, today) {
         items
             .filter { item ->
                 (search.isBlank() ||
@@ -287,7 +361,7 @@ private fun ExpiryApp(
             )
     }
 
-    val counts = remember(items) {
+    val counts = remember(items, today) {
         mapOf(
             Filter.EXPIRED to items.count { status(it) == ExpiryStatus.EXPIRED },
             Filter.TODAY to items.count { status(it) == ExpiryStatus.TODAY },
@@ -347,7 +421,7 @@ private fun ExpiryApp(
         bottomBar = {
             Column {
                 ExpiryBannerAd(
-                    visible = adsReady && !isPremium,
+                    visible = adsReady && checked && !isPremium,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
                 )
                 NavigationBar {
@@ -411,6 +485,7 @@ private fun ExpiryApp(
             }
         }
     ) { padding ->
+        androidx.compose.runtime.key(today) {
         when (tab) {
             AppTab.HOME -> HomeScreen(
                 padding = padding,
@@ -444,12 +519,14 @@ private fun ExpiryApp(
                 onAdd = { showAdd = true }
             )
 
-            AppTab.STATS -> StatsScreen(
-                padding = padding,
-                productItems = items,
-                scans = repository.scanHistory(),
-                outcomes = repository.outcomeHistory()
-            )
+            AppTab.STATS -> {
+                val history by androidx.compose.runtime.produceState(
+                    emptyList<ScanEvent>() to emptyList<OutcomeEvent>(), items, scannedBarcode
+                ) {
+                    value = withContext(Dispatchers.IO) { repository.scanHistory() to repository.outcomeHistory() }
+                }
+                StatsScreen(padding = padding, productItems = items, scans = history.first, outcomes = history.second)
+            }
 
             AppTab.MORE -> MoreScreen(
                 padding = padding,
@@ -460,6 +537,15 @@ private fun ExpiryApp(
                 }
             )
         }
+        }
+    }
+
+    if (dataError) {
+        AlertDialog(onDismissRequest = { dataError = false },
+            title = { Text(stringResource(R.string.data_operation_error)) },
+            confirmButton = { TextButton(onClick = { dataError = false; tab = AppTab.MORE; showAdd = false; editing = null; deleteTarget = null; outcomeTarget = null; onBarcodeConsumed() }) {
+                Text(stringResource(R.string.close))
+            } })
     }
 
     if (showAdd) {
@@ -475,11 +561,7 @@ private fun ExpiryApp(
                 onBarcodeConsumed()
             }
         ) { item ->
-            repository.save(item)
-            scheduleReminder(context, item)
-            items = repository.all()
-            showAdd = false
-            onBarcodeConsumed()
+            saveProduct(item) { showAdd = false; onBarcodeConsumed() }
         }
     }
 
@@ -496,12 +578,7 @@ private fun ExpiryApp(
                 onBarcodeConsumed()
             }
         ) { updated ->
-            cancelReminder(context, item.id)
-            repository.save(updated)
-            scheduleReminder(context, updated)
-            items = repository.all()
-            editing = null
-            onBarcodeConsumed()
+            saveProduct(updated) { editing = null; onBarcodeConsumed() }
         }
     }
 
@@ -513,10 +590,11 @@ private fun ExpiryApp(
             confirmButton = {
                 Button(
                     onClick = {
-                        cancelReminder(context, item.id)
-                        repository.delete(item.id)
-                        items = repository.all()
-                        deleteTarget = null
+                        updateInventory({
+                            
+                            repository.delete(item.id)
+                            cancelReminder(context, item.id)
+                        }) { deleteTarget = null }
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error
@@ -541,11 +619,11 @@ private fun ExpiryApp(
             confirmButton = {
                 Button(
                     onClick = {
-                        repository.recordOutcome(item, OutcomeType.CONSUMED)
-                        cancelReminder(context, item.id)
-                        repository.delete(item.id)
-                        items = repository.all()
-                        outcomeTarget = null
+                        updateInventory({
+                            repository.recordOutcome(item, OutcomeType.CONSUMED)
+                            repository.delete(item.id)
+                            cancelReminder(context, item.id)
+                        }) { outcomeTarget = null }
                     }
                 ) {
                     Text(stringResource(R.string.consumed))
@@ -554,11 +632,11 @@ private fun ExpiryApp(
             dismissButton = {
                 TextButton(
                     onClick = {
-                        repository.recordOutcome(item, OutcomeType.DISCARDED)
-                        cancelReminder(context, item.id)
-                        repository.delete(item.id)
-                        items = repository.all()
-                        outcomeTarget = null
+                        updateInventory({
+                            repository.recordOutcome(item, OutcomeType.DISCARDED)
+                            repository.delete(item.id)
+                            cancelReminder(context, item.id)
+                        }) { outcomeTarget = null }
                     }
                 ) {
                     Text(stringResource(R.string.discarded))
@@ -1595,7 +1673,7 @@ private fun MoreScreen(
             }.onSuccess { raw ->
                 if (importExpiryBackup(context, raw)) {
                     Toast.makeText(context, R.string.data_imported, Toast.LENGTH_SHORT).show()
-                    context.recreate()
+                    (context as? Activity)?.recreate()
                 } else {
                     Toast.makeText(context, R.string.data_invalid, Toast.LENGTH_SHORT).show()
                 }
@@ -1697,7 +1775,7 @@ private fun MoreScreen(
                                 onClick = {
                                     themeMode = mode
                                     prefs.edit().putString("theme_mode", mode).apply()
-                                    context.recreate()
+                                    (context as? Activity)?.recreate()
                                 },
                                 label = { Text(stringResource(label)) }
                             )
@@ -1800,7 +1878,7 @@ private fun MoreScreen(
                     onClick = {
                         clearExpiryData(context)
                         confirmClear = false
-                        context.recreate()
+                        (context as? Activity)?.recreate()
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error
@@ -2082,6 +2160,9 @@ private fun PremiumDialog(
                         }
                     }
 
+                    TextButton(onClick = { billingManager.refresh() }) {
+                        Text(stringResource(R.string.refresh_purchases))
+                    }
                     if (isPremium) {
                         Surface(
                             Modifier.fillMaxWidth(),
@@ -2215,22 +2296,25 @@ private fun ExpiryDialog(
     onSave: (ExpiryItem) -> Unit
 ) {
     val context = LocalContext.current
-    var name by remember(existing?.id, initialBarcode, initialName) {
-        mutableStateOf(initialName.ifBlank { existing?.name ?: "" })
+    var barcode by rememberSaveable(existing?.id, initialBarcode) {
+        mutableStateOf(initialBarcode.ifBlank { existing?.barcode.orEmpty() })
     }
-    var category by remember(existing?.id, initialBarcode, initialCategory) {
-        mutableStateOf(initialCategory.ifBlank { existing?.category ?: "" })
+    var name by rememberSaveable(existing?.id, initialBarcode) { mutableStateOf(initialName) }
+    var category by rememberSaveable(existing?.id, initialBarcode) { mutableStateOf(initialCategory) }
+    var imageUrl by rememberSaveable(existing?.id, initialBarcode) { mutableStateOf(initialImageUrl) }
+    var nameEdited by rememberSaveable(existing?.id, initialBarcode) { mutableStateOf(false) }
+    var categoryEdited by rememberSaveable(existing?.id, initialBarcode) { mutableStateOf(false) }
+    LaunchedEffect(initialName, initialCategory, initialImageUrl) {
+        if (barcode == initialBarcode) {
+            if (!nameEdited) name = initialName
+            if (!categoryEdited) category = initialCategory
+            imageUrl = initialImageUrl
+        }
     }
-    var barcode by remember(existing?.id, initialBarcode) {
-        mutableStateOf(initialBarcode.ifBlank { existing?.barcode ?: "" })
-    }
-    var imageUrl by remember(existing?.id, initialBarcode, initialImageUrl) {
-        mutableStateOf(initialImageUrl.ifBlank { existing?.imageUrl ?: "" })
-    }
-    var reminder by remember(existing?.id) {
+    var reminder by rememberSaveable(existing?.id) {
         mutableStateOf((existing?.reminderDays ?: 7).toString())
     }
-    var date by remember(existing?.id) {
+    var date by rememberSaveable(existing?.id) {
         mutableLongStateOf(existing?.expiryMillis ?: System.currentTimeMillis())
     }
     var error by remember(existing?.id) { mutableStateOf(false) }
@@ -2258,6 +2342,7 @@ private fun ExpiryDialog(
                 OutlinedTextField(
                     value = name,
                     onValueChange = {
+                        nameEdited = true
                         name = it
                         error = false
                     },
@@ -2269,7 +2354,7 @@ private fun ExpiryDialog(
 
                 OutlinedTextField(
                     value = category,
-                    onValueChange = { category = it },
+                    onValueChange = { categoryEdited = true; category = it },
                     label = { Text(stringResource(R.string.category_optional)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
@@ -2277,7 +2362,7 @@ private fun ExpiryDialog(
 
                 OutlinedTextField(
                     value = barcode,
-                    onValueChange = { barcode = it },
+                    onValueChange = { barcode = it; imageUrl = "" },
                     label = { Text(stringResource(R.string.barcode_optional)) },
                     singleLine = true,
                     trailingIcon = {

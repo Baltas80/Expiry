@@ -64,7 +64,15 @@ private fun writePreferences(target: SharedPreferences, values: Map<String, *>) 
 }
 
 fun importExpiryBackup(context: Context, raw: String): Boolean {
-    val sections = runCatching { parseExpiryBackup(raw) }.getOrNull() ?: return false
+    val sections = runCatching {
+        parseExpiryBackup(raw).also { data ->
+            val store = data.getValue("expiry_store")
+            store["items"]?.let { ExpiryRepository.parseItems(it as String) }
+            store["scan_history"]?.let { JSONArray(it as String) }
+            store["product_catalog"]?.let { JSONObject(it as String) }
+            data.getValue("expiry_local_outcomes")["history"]?.let { JSONArray(it as String) }
+        }
+    }.getOrNull() ?: return false
     val preferences = BACKUP_SECTIONS.associateWith {
         context.getSharedPreferences(it, Context.MODE_PRIVATE)
     }

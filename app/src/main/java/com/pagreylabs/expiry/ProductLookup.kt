@@ -23,27 +23,25 @@ object ProductLookup {
         val imageUrl: String = ""
     )
 
-    fun lookup(barcode: String, callback: (Result?) -> Unit) {
-        Thread {
-            val result = runCatching {
-                barcodeCandidates(barcode).asSequence()
-                    .mapNotNull { candidate ->
-                        lookupLocal(candidate) ?: lookupRemote(candidate)
-                    }
-                    .firstOrNull()
-            }.getOrNull()
-            callback(result)
-        }.start()
-    }
+    private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
 
-    /**
-     * Keeps candidate generation deterministic and network-free for unit tests.
-     *
-     * We preserve the scanned value first, then add common GTIN equivalents:
-     * UPC-A <-> EAN-13-with-leading-zero, 11-digit UPC payload, and GTIN-14
-     * base variants. For GS1 strings containing AI (01), the 14-digit GTIN
-     * is extracted too.
-     */
+    fun lookup(barcode: String, callback: (Result?) -> Unit): java.util.concurrent.Future<*> =
+        worker.submit {
+            val result = runCatching {
+                val candidates = lookupKeys(barcode)
+                candidates.firstNotNullOfOrNull(::lookupLocal)
+                    ?: candidates.filter(::validGtin).firstNotNullOfOrNull { code ->
+                        if (Thread.currentThread().isInterrupted) null
+                        else lookupRemote(code)?.takeIf { it.found }
+                    } ?: Result(found = false)
+            }.getOrNull()
+            if (!Thread.currentThread().isInterrupted) callback(result)
+        }
+
+    private fun validGtin(code: String): Boolean =
+        code.length in listOf(8, 12, 13, 14) && code.all { it in '0'..'9' } &&
+            code.reversed().mapIndexed { i, c -> (c - '0') * if (i % 2 == 0) 1 else 3 }.sum() % 10 == 0
+
     internal fun barcodeCandidates(barcode: String): List<String> {
         val raw = barcode.trim()
         if (raw.isBlank()) return emptyList()
@@ -79,10 +77,28 @@ object ProductLookup {
         return result.toList()
     }
 
+    private fun lookupKeys(barcode: String): List<String> {
+        val raw = barcode.trim()
+        if (raw.isEmpty()) return emptyList()
+        val compact = raw.replace(Regex("\\s+"), "")
+        val result = linkedSetOf(raw, compact)
+        val gs1 = Regex("^(?:\\]C1|\\]d2|\\]Q3)?(?:\\(01\\)|01)([0-9]{14})").find(compact)
+        val code = gs1?.groupValues?.get(1) ?: compact
+        if (gs1 != null) result.add(code)
+        if (code.length == 11 && validGtin("0$code")) result.add("0$code")
+        if (validGtin(code) && code.length >= 12) {
+            val padded = code.padStart(14, '0')
+            for (size in 12..14) {
+                if (padded.dropLast(size).all { it == '0' }) result.add(padded.takeLast(size))
+            }
+        }
+        return result.toList()
+    }
+
     private fun lookupLocal(barcode: String): Result? {
         if (barcode.isBlank()) return null
         val product = ExpiryRepository(ExpiryApplication.appContext).findProductByBarcode(barcode) ?: return null
-        return Result(found = true, name = product.name, category = product.category)
+        return Result(found = true, name = product.name, category = product.category, imageUrl = product.imageUrl)
     }
 
     private fun lookupRemote(barcode: String): Result? {
@@ -98,8 +114,8 @@ object ProductLookup {
         val url = URL(urlText)
         val connection = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 7000
-            readTimeout = 7000
+            connectTimeout = 3500
+            readTimeout = 3500
             instanceFollowRedirects = true
             setRequestProperty("Accept", "application/json")
             setRequestProperty(
@@ -143,7 +159,7 @@ object ProductLookup {
             imageUrl = imageUrl
         )
         if (result.found) {
-            ExpiryRepository(ExpiryApplication.appContext).rememberProduct(barcode, result.name, result.category)
+            ExpiryRepository(ExpiryApplication.appContext).rememberProduct(barcode, result.name, result.category, result.imageUrl)
         }
         return result
     }

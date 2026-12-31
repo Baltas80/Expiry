@@ -37,6 +37,10 @@ class PremiumBillingManager(context: Context) : AutoCloseable {
 
     private val appContext = context.applicationContext
     private val _isPremium = MutableStateFlow(false)
+    private val _checked = MutableStateFlow(false)
+    val checked = _checked.asStateFlow()
+    private var generation = 0
+    private var completed = 0
     private val subscriptionActive = MutableStateFlow(false)
     private val lifetimeActive = MutableStateFlow(false)
     private val _offers = MutableStateFlow<List<SubscriptionOffer>>(emptyList())
@@ -49,8 +53,7 @@ class PremiumBillingManager(context: Context) : AutoCloseable {
     private val billingClient = BillingClient.newBuilder(appContext)
         .setListener { billingResult, purchases ->
             if (billingResult.responseCode == BillingClient.BillingResponseCode.OK && purchases != null) {
-                processSubscriptionPurchases(purchases)
-                processOneTimePurchases(purchases)
+                refresh()
             }
         }
         .enableAutoServiceReconnection()
@@ -74,7 +77,7 @@ class PremiumBillingManager(context: Context) : AutoCloseable {
                 }
             }
 
-            override fun onBillingServiceDisconnected() = Unit
+            override fun onBillingServiceDisconnected() { _checked.value = false }
         })
     }
 
@@ -84,6 +87,9 @@ class PremiumBillingManager(context: Context) : AutoCloseable {
             return
         }
 
+        _checked.value = false
+        completed = 0
+        generation++
         querySubscriptionDetails()
         queryLifetimeDetails()
         queryActivePurchases(ProductType.SUBS)
@@ -134,18 +140,21 @@ class PremiumBillingManager(context: Context) : AutoCloseable {
     }
 
     private fun queryActivePurchases(productType: String) {
+        val request = generation
         billingClient.queryPurchasesAsync(
             QueryPurchasesParams.newBuilder()
                 .setProductType(productType)
                 .build()
         ) { result, purchases ->
-            if (result.responseCode != BillingClient.BillingResponseCode.OK) return@queryPurchasesAsync
+            if (request != generation || result.responseCode != BillingClient.BillingResponseCode.OK) return@queryPurchasesAsync
 
             if (productType == ProductType.SUBS) {
                 processSubscriptionPurchases(purchases)
             } else {
                 processOneTimePurchases(purchases)
             }
+            completed++
+            if (completed == 2) _checked.value = true
         }
     }
 

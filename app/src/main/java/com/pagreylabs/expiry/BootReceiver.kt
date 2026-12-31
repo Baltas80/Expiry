@@ -55,10 +55,16 @@ class BootReceiver : BroadcastReceiver() {
         when (intent.action) {
             Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED,
             Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED -> {
-                try {
-                    ExpiryReminderScheduler.rescheduleAll(context)
-                } catch (error: IllegalStateException) {
-                    Log.e("BootReceiver", "Cannot reschedule reminders because inventory data is corrupt", error)
+                val pending = goAsync()
+                val app = context.applicationContext
+                kotlin.concurrent.thread {
+                    try {
+                        ExpiryReminderScheduler.rescheduleAll(app)
+                    } catch (error: IllegalStateException) {
+                        Log.e("BootReceiver", "Cannot restore reminders", error)
+                    } finally {
+                        pending.finish()
+                    }
                 }
             }
         }

@@ -11,8 +11,8 @@ android {
         applicationId = "com.pagreylabs.expiry"
         minSdk = 24
         targetSdk = 36
-        versionCode = 12
-        versionName = "1.0.6"
+        versionCode = 13
+        versionName = "1.0.7"
         // Italian is intentionally excluded because a transitive dependency ships
         // a malformed values-it resource that fails AAPT during resource merging.
         resourceConfigurations.addAll(setOf(

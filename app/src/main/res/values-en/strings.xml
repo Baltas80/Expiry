@@ -111,4 +111,6 @@
     <string name="settings_privacy_description">Inventory, scans and history stay local. A manual backup is created only when you request it.</string>
     <string name="settings_about_section">About Expiry</string>
     <string name="settings_about_description">Expiry helps track expiry dates, reduce waste and keep your pantry organized.</string>
+    <string name="refresh_purchases">Restore purchases</string>
+    <string name="no_future_alert">The reminder time has passed. Product saved without an alert.</string>
 </resources>
