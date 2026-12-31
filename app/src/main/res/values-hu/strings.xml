@@ -100,4 +100,6 @@
     <string name="settings_privacy_description">A készlet, a beolvasások és az előzmények adatai helyben maradnak. Kézi mentés csak akkor készül, amikor kéred.</string>
     <string name="settings_about_section">Az Expiry névjegye</string>
     <string name="settings_about_description">Az Expiry segít nyomon követni a lejárati dátumokat, csökkenteni a pazarlást és rendszerezni a kamrát.</string>
+    <string name="refresh_purchases">Vásárlások visszaállítása</string>
+    <string name="no_future_alert">Az időpont elmúlt. Mentve emlékeztető nélkül.</string>
 </resources>

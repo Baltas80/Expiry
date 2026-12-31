@@ -22,19 +22,18 @@ class ProductLookupTest {
     }
 
     @Test
-    fun gtin14ProducesBaseGtinCandidates() {
+    fun nonzeroPackagingIndicatorKeepsGtin14Identity() {
         val candidates = ProductLookup.barcodeCandidates("10012345678902")
 
-        assertTrue(candidates.contains("0012345678902"))
-        assertTrue(candidates.contains("001234567890"))
+        assertEquals(listOf("10012345678902"), candidates)
     }
 
     @Test
     fun gs1Ai01ExtractsProductGtinFromScannedText() {
-        val candidates = ProductLookup.barcodeCandidates("(01)08412345678901(17)270101")
+        val candidates = ProductLookup.barcodeCandidates("(01)08412345678905(17)270101")
 
-        assertTrue(candidates.contains("08412345678901"))
-        assertEquals("(01)08412345678901(17)270101", candidates.first())
+        assertTrue(candidates.contains("08412345678905"))
+        assertEquals("(01)08412345678905(17)270101", candidates.first())
     }
 
     @Test

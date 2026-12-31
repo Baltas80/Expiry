@@ -1,177 +1,82 @@
 package com.pagreylabs.expiry
 
+import android.content.Context
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 
-/**
- * Global barcode lookup.
- *
- * Expiry first checks its local catalog, then queries Open Food Facts' universal
- * Product Opener endpoint with product_type=all. The endpoint can resolve food,
- * beauty, pet-food and other product records across the Open* Facts instances.
- *
- * Barcode input is normalized conservatively so common GTIN representations from
- * different markets can be resolved without changing the user's original code.
- */
 object ProductLookup {
     data class Result(
         val found: Boolean,
         val name: String = "",
         val category: String = "",
-        val imageUrl: String = ""
+        val imageUrl: String = "",
+        val source: String = ""
     )
 
-    fun lookup(barcode: String, callback: (Result?) -> Unit) {
-        Thread {
-            val result = runCatching {
-                barcodeCandidates(barcode).asSequence()
-                    .mapNotNull { candidate ->
-                        lookupLocal(candidate) ?: lookupRemote(candidate)
-                    }
-                    .firstOrNull()
-            }.getOrNull()
-            callback(result)
-        }.start()
-    }
+    private const val CACHE = "expiry_remote_catalog"
+    private const val FRESH_MS = 30L * 24 * 60 * 60 * 1000
+    private const val RETRY_MS = 60L * 60 * 1000
+    private const val MAX_CACHE = 5000
+    private val worker = Executors.newSingleThreadExecutor()
 
-    /**
-     * Keeps candidate generation deterministic and network-free for unit tests.
-     *
-     * We preserve the scanned value first, then add common GTIN equivalents:
-     * UPC-A <-> EAN-13-with-leading-zero, 11-digit UPC payload, and GTIN-14
-     * base variants. For GS1 strings containing AI (01), the 14-digit GTIN
-     * is extracted too.
-     */
-    internal fun barcodeCandidates(barcode: String): List<String> {
-        val raw = barcode.trim()
-        if (raw.isBlank()) return emptyList()
+    internal fun barcodeCandidates(barcode: String): List<String> =
+        if (barcode.isBlank()) emptyList()
+        else (listOf(barcode.trim()) + Gs1Barcode.keys(barcode)).distinct()
 
-        val result = linkedSetOf<String>()
-        fun add(value: String) {
-            val clean = value.trim()
-            if (clean.isNotBlank()) result += clean
+    fun lookup(barcode: String, callback: (Result?) -> Unit): Future<*> =
+        worker.submit {
+            var delivered: Result? = null
+            val result = runCatching { resolve(barcode) { cached ->
+                if (!Thread.currentThread().isInterrupted) { delivered = cached; callback(cached) }
+            } }.getOrNull()
+            if (!Thread.currentThread().isInterrupted && (result != delivered || delivered == null)) callback(result ?: delivered)
         }
 
-        add(raw)
+    private fun resolve(raw: String, onCached: (Result) -> Unit): Result {
+        val ctx = ExpiryApplication.appContext
+        val repository = ExpiryRepository(ctx)
+        val keys = Gs1Barcode.keys(raw)
+        val local = (listOf(Gs1Barcode.identity(raw)) + keys + raw.trim()).distinct()
+            .firstNotNullOfOrNull { key -> repository.findProductByBarcode(key) }
+            ?.let { Result(true, it.name, it.category, it.imageUrl, "local") }
+        if (keys.isEmpty()) return local ?: Result(false)
 
-        val compact = raw.replace(Regex("\\s+"), "")
-        if (compact != raw) add(compact)
-
-        Regex("01\\D*(\\d{14})").findAll(raw)
-            .map { it.groupValues[1] }
-            .forEach(::add)
-
-        val numeric = compact.filter(Char::isDigit)
-        if (numeric.length == compact.length) {
-            when (numeric.length) {
-                11 -> add("0$numeric")
-                12 -> add("0$numeric")
-                13 -> if (numeric.startsWith("0")) add(numeric.substring(1))
-                14 -> {
-                    add(numeric.substring(1))
-                    add(numeric.substring(1, 13))
-                }
-            }
+        val prefs = ctx.getSharedPreferences(CACHE, Context.MODE_PRIVATE)
+        val key = Gs1Barcode.identity(raw)
+        val cached = runCatching { JSONObject(prefs.getString(key, "{}") ?: "{}") }.getOrDefault(JSONObject())
+        val previous = cached.optString("name").takeIf { it.isNotBlank() }?.let {
+            Result(true, it, cached.optString("category"), cached.optString("image"), cached.optString("source"))
         }
-
-        return result.toList()
-    }
-
-    private fun lookupLocal(barcode: String): Result? {
-        if (barcode.isBlank()) return null
-        val product = ExpiryRepository(ExpiryApplication.appContext).findProductByBarcode(barcode) ?: return null
-        return Result(found = true, name = product.name, category = product.category)
-    }
-
-    private fun lookupRemote(barcode: String): Result? {
-        val query = "?product_type=all&" + localizationQuery() +
-            "&fields=code,product_name,abbreviated_product_name,generic_name,categories,categories_tags,image_front_url,image_url"
-
-        val v3 = requestProduct("https://world.openfoodfacts.org/api/v3/product/" + barcode + query, barcode)
-        return v3 ?: requestProduct("https://world.openfoodfacts.org/api/v2/product/" + barcode + query, barcode)
-    }
-
-    /** v3/v2 share the same result parsing; HttpURLConnection follows redirects. */
-    private fun requestProduct(urlText: String, barcode: String): Result? {
-        val url = URL(urlText)
-        val connection = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 7000
-            readTimeout = 7000
-            instanceFollowRedirects = true
-            setRequestProperty("Accept", "application/json")
-            setRequestProperty(
-                "User-Agent",
-                "Expiry/1.0 (https://github.com/Baltas80/Expiry; contact via GitHub)"
-            )
+        // Keep manual edits even when an external catalogue changes.
+        val manual = local?.takeIf {
+            previous == null || it.name != previous.name || it.category != previous.category || it.imageUrl != previous.imageUrl
         }
-        return try {
-            if (connection.responseCode !in 200..299) return null
-            val root = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
-            if (root.optInt("status", 0) != 1) return null
-            productResult(root.optJSONObject("product"), barcode)
-        } finally {
-            connection.disconnect()
+        val fallback = manual ?: previous ?: local
+        val now = System.currentTimeMillis()
+        if (now - cached.optLong("updated", 0) in 0 until FRESH_MS ||
+            now - cached.optLong("attempt", 0) in 0 until RETRY_MS) return fallback ?: Result(false)
+
+        fallback?.let(onCached)
+        if (Thread.currentThread().isInterrupted) return fallback ?: Result(false)
+        val remote = ProductSources.lookup(raw)
+        if (Thread.currentThread().isInterrupted) return fallback ?: Result(false)
+        if (remote != null && remote.found) {
+            cached.put("name", remote.name).put("category", remote.category)
+                .put("image", remote.imageUrl).put("source", remote.source).put("updated", now)
         }
-    }
-
-    private fun productResult(product: JSONObject?, barcode: String): Result {
-        if (product == null) return Result(found = false)
-
-        val name = normalizeProductName(
-            firstNonBlank(
-                product.optString("product_name"),
-                product.optString("abbreviated_product_name"),
-                product.optString("generic_name")
-            )
-        )
-        val category = firstCategory(
-            product.optString("categories"),
-            product.optString("categories_tags")
-        )
-        val imageUrl = firstNonBlank(
-            product.optString("image_front_url"),
-            product.optString("image_url")
-        )
-
-        val result = Result(
-            found = name.isNotBlank() || category.isNotBlank(),
-            name = name,
-            category = category,
-            imageUrl = imageUrl
-        )
-        if (result.found) {
-            ExpiryRepository(ExpiryApplication.appContext).rememberProduct(barcode, result.name, result.category)
+        cached.put("attempt", now)
+        val editor = prefs.edit().putString(key, cached.toString())
+        if (!prefs.contains(key) && prefs.all.size >= MAX_CACHE) {
+            prefs.all.entries.minByOrNull {
+                runCatching { JSONObject(it.value as String).optLong("attempt", 0) }.getOrDefault(0)
+            }?.let { editor.remove(it.key) }
         }
-        return result
+        editor.apply()
+        return manual ?: remote ?: fallback ?: Result(false)
     }
 
-    private fun firstCategory(vararg values: String): String =
-        values.asSequence()
-            .flatMap { raw -> raw.split(',').asSequence().map { it.trim() } }
-            .firstOrNull { it.isNotBlank() }
-            .orEmpty()
-
-    private fun localizationQuery(): String {
-        val locale = Locale.getDefault()
-        val language = locale.language.takeIf { it.length == 2 }.orEmpty()
-        val country = locale.country.takeIf { it.length == 2 }.orEmpty()
-        val tagsLanguage = language.ifBlank { "en" }
-        return buildList {
-            if (language.isNotBlank()) add("lc=" + language)
-            if (country.isNotBlank()) add("cc=" + country)
-            add("tags_lc=" + tagsLanguage)
-        }.joinToString("&")
+    fun clearCache(context: Context) {
+        context.getSharedPreferences(CACHE, Context.MODE_PRIVATE).edit().clear().apply()
     }
-
-    private fun normalizeProductName(value: String): String {
-        if (value.isBlank()) return value
-        if (!value.contains("leche", ignoreCase = true)) return value
-        return value.replace(Regex("\\busted\\b", RegexOption.IGNORE_CASE), "UHT")
-    }
-
-    private fun firstNonBlank(vararg values: String): String =
-        values.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
 }

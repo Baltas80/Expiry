@@ -19,7 +19,7 @@ class LocalProductCatalog(
         trimToLimit()
     }
 
-    fun remember(barcode: String, name: String, category: String = "", updatedAt: Long = System.currentTimeMillis()) {
+    fun remember(barcode: String, name: String, category: String = "", updatedAt: Long = System.currentTimeMillis(), imageUrl: String = "") {
         val cleanBarcode = barcode.trim()
         val cleanName = name.trim()
         if (cleanBarcode.isBlank() || cleanName.isBlank()) return
@@ -28,6 +28,7 @@ class LocalProductCatalog(
             put("name", cleanName)
             put("category", category.trim())
             put("updatedAt", updatedAt)
+            if (imageUrl.isNotBlank()) put("imageUrl", imageUrl)
         })
         trimToLimit()
     }
@@ -38,7 +39,7 @@ class LocalProductCatalog(
         val entry = catalog.optJSONObject(cleanBarcode) ?: return null
         val name = entry.optString("name").trim()
         if (name.isBlank()) return null
-        return CatalogProduct(name, entry.optString("category").trim())
+        return CatalogProduct(name, entry.optString("category").trim(), entry.optString("imageUrl"))
     }
 
     fun size(): Int = catalog.length()
