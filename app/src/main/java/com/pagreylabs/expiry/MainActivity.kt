@@ -135,6 +135,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var adsManager: AdsManager
 
     private var scannedBarcode by mutableStateOf<String?>(null)
+    private var scannedDate by mutableStateOf<Long?>(null)
     private var scannedProductName by mutableStateOf("")
     private var scannedProductCategory by mutableStateOf("")
     private var scannedProductImageUrl by mutableStateOf("")
@@ -158,6 +159,7 @@ class MainActivity : ComponentActivity() {
             ExpiryTheme {
                 ExpiryApp(
                     scannedBarcode = scannedBarcode,
+                    scannedDate = scannedDate,
                     scannedProductName = scannedProductName,
                     scannedProductCategory = scannedProductCategory,
                     scannedProductImageUrl = scannedProductImageUrl,
@@ -182,6 +184,7 @@ class MainActivity : ComponentActivity() {
         scanVersion++
         lookup?.cancel(true)
         scannedBarcode = null
+        scannedDate = null
         scannedProductName = ""
         scannedProductCategory = ""
         scannedProductImageUrl = ""
@@ -198,8 +201,10 @@ class MainActivity : ComponentActivity() {
                 barcode.rawValue?.trim()?.takeIf { it.isNotEmpty() }?.let { code ->
                     clearScan()
                     val version = scanVersion
-                    scannedBarcode = code
-                    kotlin.concurrent.thread { ExpiryRepository(applicationContext).recordScan(code) }
+                    val identity = Gs1Barcode.identity(code)
+                    scannedDate = Gs1Barcode.parse(code)?.date
+                    scannedBarcode = identity
+                    kotlin.concurrent.thread { ExpiryRepository(applicationContext).recordScan(identity) }
                     lookup = ProductLookup.lookup(code) { result ->
                         runOnUiThread {
                             if (scanVersion != version || isDestroyed || isFinishing) return@runOnUiThread
@@ -246,6 +251,7 @@ private fun dateText(millis: Long): String =
 @Composable
 private fun ExpiryApp(
     scannedBarcode: String?,
+    scannedDate: Long?,
     scannedProductName: String,
     scannedProductCategory: String,
     scannedProductImageUrl: String,
@@ -554,6 +560,7 @@ private fun ExpiryApp(
             initialBarcode = scannedBarcode ?: "",
             initialName = scannedProductName,
             initialCategory = scannedProductCategory,
+            initialDate = scannedDate,
             initialImageUrl = scannedProductImageUrl,
             onScanBarcode = onScanBarcode,
             onDismiss = {
@@ -571,6 +578,7 @@ private fun ExpiryApp(
             initialBarcode = scannedBarcode ?: item.barcode,
             initialName = scannedProductName.ifBlank { item.name },
             initialCategory = scannedProductCategory.ifBlank { item.category },
+            initialDate = scannedDate,
             initialImageUrl = scannedProductImageUrl.ifBlank { item.imageUrl },
             onScanBarcode = onScanBarcode,
             onDismiss = {
@@ -2291,6 +2299,7 @@ private fun ExpiryDialog(
     initialName: String,
     initialCategory: String,
     initialImageUrl: String,
+    initialDate: Long?,
     onScanBarcode: () -> Unit,
     onDismiss: () -> Unit,
     onSave: (ExpiryItem) -> Unit
@@ -2314,8 +2323,8 @@ private fun ExpiryDialog(
     var reminder by rememberSaveable(existing?.id) {
         mutableStateOf((existing?.reminderDays ?: 7).toString())
     }
-    var date by rememberSaveable(existing?.id) {
-        mutableLongStateOf(existing?.expiryMillis ?: System.currentTimeMillis())
+    var date by rememberSaveable(existing?.id, initialBarcode, initialDate) {
+        mutableLongStateOf(initialDate ?: existing?.expiryMillis ?: System.currentTimeMillis())
     }
     var error by remember(existing?.id) { mutableStateOf(false) }
 

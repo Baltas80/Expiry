@@ -111,6 +111,7 @@ fun importExpiryBackup(context: Context, raw: String): Boolean {
 }
 
 fun clearExpiryData(context: Context) {
+    ProductLookup.clearCache(context)
     val ids = runCatching { ExpiryRepository(context).all().map { it.id } }.getOrDefault(emptyList())
     ExpiryReminderScheduler.cancel(context, ids)
     context.getSharedPreferences("expiry_store", Context.MODE_PRIVATE).edit().clear().apply()
